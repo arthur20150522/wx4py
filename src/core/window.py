@@ -12,6 +12,8 @@ from .win32 import (
     is_window_visible,
     check_and_fix_registry,
     ensure_screen_reader_flag,
+    ensure_nvda_running,
+    is_nvda_running,
     restart_wechat_process,
 )
 from .tray import restore_wechat_from_native_tray
@@ -490,6 +492,23 @@ class WeChatWindow:
         except Exception as e:
             logger.warning(f"屏幕阅读器标志检查失败: {e}")
 
+        # 第2.5步：如本机已部署静音 NVDA（用于微信 4.1.x 白名单加载完整 UIA 树），确保其正在运行。
+        try:
+            nvda_status = ensure_nvda_running()
+            if nvda_status == "started":
+                logger.info("已自动拉起静音 NVDA 以启用微信 4.1.x 完整 UIA 控件树")
+            elif nvda_status == "already_running":
+                logger.debug("静音 NVDA 已在运行")
+            elif nvda_status == "not_installed":
+                logger.debug(
+                    "未检测到本地 NVDA；若微信 4.1.x UIA 退化为 2 个节点，"
+                    "请运行 python scripts/setup_nvda_silent.py --autostart --restart-wechat"
+                )
+            else:
+                logger.warning("检测到本地 NVDA 但启动超时，将继续尝试连接微信")
+        except Exception as e:
+            logger.warning(f"NVDA 状态检查失败: {e}")
+
         # 只有 RunningState 原值为 0 时，才要求重启微信使修复生效。
         settings_changed = _should_restart_after_registry_fix(registry_status)
 
@@ -528,10 +547,17 @@ class WeChatWindow:
         node_count = _count_uia_descendants(self._uia.root)
         logger.debug(f"UIA 健康检查: 控件树节点数={node_count}")
         if node_count < _MIN_UIA_TREE_NODES:
-            logger.warning(
-                f"UIA 控件树较少（仅 {node_count} 个节点），"
-                "继续按当前会话执行，不再仅凭该检测结果触发重启。"
-            )
+            if not is_nvda_running():
+                logger.warning(
+                    f"UIA 控件树较少（仅 {node_count} 个节点）且未检测到 NVDA 运行。"
+                    "微信 4.1.x 可能需要静音 NVDA 才能暴露完整原生控件树，"
+                    "可执行: python scripts/setup_nvda_silent.py --autostart --restart-wechat"
+                )
+            else:
+                logger.warning(
+                    f"UIA 控件树较少（仅 {node_count} 个节点），"
+                    "若 NVDA 是在微信之后启动的，请重启一次微信使 nvdaHelperRemote.dll 生效。"
+                )
 
         self._initialized = True
         logger.info("成功连接到微信")

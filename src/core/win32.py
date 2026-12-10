@@ -48,6 +48,131 @@ def ensure_screen_reader_flag() -> bool:
     )
     return True
 
+_NVDA_SILENT_INI = """schemaVersion = 15
+[general]
+	showWelcomeDialogAtStartup = False
+	playStartAndExitSounds = False
+	saveConfigurationOnExit = False
+	askToExit = False
+	loggingLevel = ERROR
+[speech]
+	synth = silence
+[update]
+	autoCheck = False
+	allowUsageStats = False
+"""
+
+
+def is_nvda_running() -> bool:
+    """检查当前系统是否有 nvda.exe 进程正在运行。"""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq nvda.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=creationflags,
+        )
+        return "nvda.exe" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def find_nvda_executable() -> Optional[str]:
+    """按优先级查找本机已安装的 NVDA 可执行文件路径。"""
+    candidates = []
+    env_path = os.environ.get("WX4PY_NVDA_PATH", "").strip()
+    if env_path:
+        candidates.append(env_path)
+    candidates.extend([
+        r"C:\nvda\nvda.exe",
+        r"C:\Program Files (x86)\NVDA\nvda.exe",
+        r"C:\Program Files\NVDA\nvda.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "nvda", "nvda.exe"),
+    ])
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def configure_nvda_silent(nvda_exe: str) -> Optional[str]:
+    """
+    为便携版 NVDA 写入静音配置（synth = silence、无欢迎弹窗、无提示音）。
+
+    仅在便携版目录（存在 userConfig 目录或可写同级目录）下生效；
+    若已有配置且已设为 silence，则不覆盖用户自定义项。
+    """
+    try:
+        nvda_dir = os.path.dirname(os.path.abspath(nvda_exe))
+        user_cfg_dir = os.path.join(nvda_dir, "userConfig")
+        ini_path = os.path.join(user_cfg_dir, "nvda.ini")
+
+        if os.path.isfile(ini_path):
+            try:
+                existing = open(ini_path, "r", encoding="utf-8", errors="ignore").read()
+                if "synth = silence" in existing:
+                    return ini_path
+            except Exception:
+                pass
+
+        # 仅对便携目录写入，避免无权限修改 Program Files
+        if "program files" in nvda_dir.lower() and not os.path.isdir(user_cfg_dir):
+            return None
+
+        os.makedirs(user_cfg_dir, exist_ok=True)
+        with open(ini_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(_NVDA_SILENT_INI)
+        return ini_path
+    except Exception:
+        return None
+
+
+def ensure_nvda_running(
+    timeout: float = 8.0,
+) -> Literal["already_running", "started", "not_installed", "failed"]:
+    """
+    确保静音 NVDA 正在运行（用于微信 4.1.x 白名单加载完整原生 UIA 控件树）。
+
+    说明：
+        微信 4.1.x 会在 Weixin.dll 中检测系统是否存在真实屏幕阅读器模块
+        （如 nvdaHelperRemote.dll），仅靠注册表或 Narrator 在部分账号/版本下
+        会被退化为仅 2 个节点的空壳树。
+        若本机未部署 NVDA，本函数静默返回 "not_installed"，不影响旧版兼容逻辑。
+    """
+    if is_nvda_running():
+        return "already_running"
+
+    nvda_exe = find_nvda_executable()
+    if not nvda_exe:
+        return "not_installed"
+
+    configure_nvda_silent(nvda_exe)
+    try:
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        subprocess.Popen(
+            [nvda_exe, "--minimal"],
+            cwd=os.path.dirname(nvda_exe),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except Exception:
+        return "failed"
+
+    deadline = time.time() + max(timeout, 1.0)
+    while time.time() < deadline:
+        if is_nvda_running():
+            return "started"
+        time.sleep(0.4)
+
+    return "failed"
+
 
 def check_and_fix_registry() -> Literal["unchanged", "fixed_zero", "created_missing"]:
     """
