@@ -30,10 +30,23 @@ from ..config import (
     SEND_RETRY_COUNT,
 )
 from ..utils.clipboard_utils import set_files_to_clipboard, set_text_to_clipboard
+from ..utils.humanize import (
+    BatchPacer,
+    human_click_control,
+    human_ctrl_hotkey,
+    human_press_key,
+    human_scroll_wheel,
+    human_sleep,
+    human_type_text,
+    is_humanize_enabled,
+    preview_pause_for_text,
+)
 from ..utils.logger import get_logger, log_send_audit
 
 logger = get_logger(__name__)
 VK_V = 0x56
+VK_F = 0x46
+VK_A = 0x41
 
 
 # 搜索结果分组名称
@@ -97,6 +110,7 @@ class ChatWindow(BasePage):
         self._recent_send_records: Dict[str, float] = {}
         self._cached_input = None       # cached _ComControlProxy
         self._cached_input_time = 0.0   # timestamp when cached
+        self._batch_pacer = BatchPacer()
 
     # ==================== 私有方法 ====================
 
@@ -187,17 +201,8 @@ class ChatWindow(BasePage):
 
     @staticmethod
     def _send_ctrl_hotkey_static(key_code: int) -> None:
-        """通过 Win32 按一次 Ctrl+<key>，用于更稳定的文本粘贴。"""
-        import win32api
-        import win32con
-
-        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-        time.sleep(0.05)
-        win32api.keybd_event(key_code, 0, 0, 0)
-        time.sleep(0.05)
-        win32api.keybd_event(key_code, 0, win32con.KEYEVENTF_KEYUP, 0)
-        time.sleep(0.05)
-        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+        """通过 Win32 按一次 Ctrl+<key>，支持按拟人化模式随机化按键节奏。"""
+        human_ctrl_hotkey(key_code)
 
     @staticmethod
     def prepare_input_for_paste(edit, *, logger_override=None):
@@ -209,22 +214,38 @@ class ChatWindow(BasePage):
 
         try:
             try:
-                edit.Click(simulateMove=False)
+                human_click_control(edit)
             except Exception:
                 try:
                     edit.SetFocus()
                 except Exception:
                     pass
 
-            time.sleep(0.2)
+            human_sleep(0.20, spread=0.30, min_s=0.10, max_s=0.40)
 
-            try:
-                edit.SendKeys('{Ctrl}a')
-                time.sleep(0.1)
-                edit.SendKeys('{Delete}')
-                time.sleep(0.1)
-            except Exception as exc:
-                active_logger.debug(f"清空聊天输入框失败: {exc}")
+            need_clear = True
+            if is_humanize_enabled():
+                try:
+                    vp = edit.GetValuePattern()
+                    if vp is not None and not (vp.Value or "").strip():
+                        need_clear = False
+                except Exception:
+                    pass
+
+            if need_clear:
+                try:
+                    if is_humanize_enabled():
+                        human_ctrl_hotkey(VK_A)
+                        human_sleep(0.09, spread=0.30, min_s=0.05, max_s=0.18)
+                        human_press_key(win32con.VK_DELETE)
+                        human_sleep(0.09, spread=0.30, min_s=0.05, max_s=0.18)
+                    else:
+                        edit.SendKeys('{Ctrl}a')
+                        time.sleep(0.1)
+                        edit.SendKeys('{Delete}')
+                        time.sleep(0.1)
+                except Exception as exc:
+                    active_logger.debug(f"清空聊天输入框失败: {exc}")
 
             return edit
         except Exception as exc:
@@ -245,7 +266,7 @@ class ChatWindow(BasePage):
             return False
 
         ChatWindow._send_ctrl_hotkey_static(VK_V)
-        time.sleep(OPERATION_INTERVAL)
+        preview_pause_for_text(text, default_interval=OPERATION_INTERVAL)
         return True
 
     @staticmethod
@@ -271,16 +292,22 @@ class ChatWindow(BasePage):
 
         active_logger = logger_override or logger
         try:
-            edit.SendKeys('{Enter}')
+            if is_humanize_enabled():
+                human_press_key(win32con.VK_RETURN)
+            else:
+                edit.SendKeys('{Enter}')
         except Exception as exc:
-            active_logger.debug(f"SendKeys Enter 失败: {exc}")
+            active_logger.debug(f"Enter 发送失败: {exc}")
             try:
-                edit.SendKeys('{Ctrl}{Enter}')
-            except Exception as fallback_exc:
-                active_logger.error(f"{send_error}: {fallback_exc}")
-                return False
+                edit.SendKeys('{Enter}')
+            except Exception:
+                try:
+                    edit.SendKeys('{Ctrl}{Enter}')
+                except Exception as fallback_exc:
+                    active_logger.error(f"{send_error}: {fallback_exc}")
+                    return False
 
-        time.sleep(0.3)
+        human_sleep(0.30, spread=0.30, min_s=0.18, max_s=0.65)
         return True
 
     def _rebuild_uia_session(self) -> bool:
@@ -289,8 +316,9 @@ class ChatWindow(BasePage):
         return self._window.refresh()
 
     def _sleep_between_batch_targets(self) -> None:
-        """批量目标间睡眠，减少 UI 争用。"""
-        time.sleep(random.uniform(BATCH_SEND_INTERVAL_MIN, BATCH_SEND_INTERVAL_MAX))
+        """批量目标间睡眠（根据拟人化模式控制偏态间隔与周期性疲劳长歇）。"""
+        delay = self._batch_pacer.wait_next()
+        logger.debug(f"批量发送间隔等待 {delay:.2f}s")
 
     def _sleep_before_send_attempt(self) -> None:
         """每次发送尝试前简短睡眠。"""
@@ -775,12 +803,22 @@ class ChatWindow(BasePage):
             # 尝试多种方式聚焦搜索框
             focused = False
 
+            if is_humanize_enabled():
+                # 拟人化模式：优先使用键盘 Ctrl+F 聚焦搜索框，减少冗余鼠标点击
+                try:
+                    human_ctrl_hotkey(VK_F)
+                    human_sleep(0.24, spread=0.30, min_s=0.14, max_s=0.45)
+                    focused = True
+                except Exception as e0:
+                    logger.debug(f"Ctrl+F 聚焦失败: {e0}")
+
             # 方法 1：Click 点击
-            try:
-                search_edit.Click(simulateMove=False)
-                focused = True
-            except Exception as e1:
-                logger.debug(f"Click 点击失败: {e1}")
+            if not focused:
+                try:
+                    human_click_control(search_edit)
+                    focused = True
+                except Exception as e1:
+                    logger.debug(f"Click 点击失败: {e1}")
 
             # 方法 2：SetFocus
             if not focused:
@@ -790,39 +828,54 @@ class ChatWindow(BasePage):
                 except Exception as e2:
                     logger.debug(f"SetFocus 聚焦失败: {e2}")
 
-            # 方法 3：用 Ctrl+F 确保搜索激活
-            try:
-                self.root.SendKeys('{Ctrl}f')
-                time.sleep(0.3)
-            except Exception:
-                pass
-
-            time.sleep(0.3)
-
-            # 使用多种方法清除已有内容
-            try:
-                # 尝试 Ctrl+A 然后 Delete
-                search_edit.SendKeys('{Ctrl}a')
-                time.sleep(0.1)
-                search_edit.SendKeys('{Delete}')
-                time.sleep(0.1)
-            except Exception as e:
-                logger.debug(f"使用 Ctrl+A/Delete 清除搜索框失败: {e}")
+            # off 模式保留原 Ctrl+F 双保险
+            if not is_humanize_enabled():
                 try:
-                    # 回退：全选并输入
-                    search_edit.SendKeys('{Ctrl}a')
-                    time.sleep(0.1)
+                    self.root.SendKeys('{Ctrl}f')
+                    time.sleep(0.3)
+                except Exception:
+                    pass
+                time.sleep(0.3)
+
+            # 使用多种方法清除已有内容（空框时在拟人化模式下跳过）
+            need_clear = True
+            if is_humanize_enabled():
+                try:
+                    vp = search_edit.GetValuePattern()
+                    if vp is not None and not (vp.Value or "").strip():
+                        need_clear = False
                 except Exception:
                     pass
 
-            # 输入关键词
+            if need_clear:
+                try:
+                    if is_humanize_enabled():
+                        human_ctrl_hotkey(VK_A)
+                        human_sleep(0.08, spread=0.30, min_s=0.04, max_s=0.16)
+                        human_press_key(win32con.VK_DELETE)
+                        human_sleep(0.08, spread=0.30, min_s=0.04, max_s=0.16)
+                    else:
+                        search_edit.SendKeys('{Ctrl}a')
+                        time.sleep(0.1)
+                        search_edit.SendKeys('{Delete}')
+                        time.sleep(0.1)
+                except Exception as e:
+                    logger.debug(f"使用 Ctrl+A/Delete 清除搜索框失败: {e}")
+                    try:
+                        search_edit.SendKeys('{Ctrl}a')
+                        time.sleep(0.1)
+                    except Exception:
+                        pass
+
+            # 输入关键词（full 模式下自动逐字敲击，绕过 IME 干扰）
             try:
-                search_edit.SendKeys(keyword)
+                if not human_type_text(keyword, control=search_edit):
+                    search_edit.SendKeys(keyword)
             except Exception as e:
                 logger.error(f"向搜索框发送按键失败: {e}")
                 return False
 
-            time.sleep(1.0)  # 等待搜索结果
+            human_sleep(1.0, spread=0.25, min_s=0.75, max_s=1.55)  # 等待搜索结果
 
             return True
         except Exception as e:
@@ -913,20 +966,20 @@ class ChatWindow(BasePage):
 
         logger.debug(f"点击: {target_result.name}")
 
-        # 尝试多种点击方式以提升兼容性
+        # 尝试多种点击方式以提升兼容性（拟人化模式下带安全区随机落点/贝塞尔移动）
         click_success = False
         try:
-            # 方法 1：标准 Click
-            target_result.ctrl.Click()
+            # 方法 1：拟人化点击（off 模式退化为原生 Click）
+            human_click_control(target_result.ctrl)
             click_success = True
         except Exception as e1:
-            logger.debug(f"标准 Click 失败: {e1}")
+            logger.debug(f"拟人化 Click 失败: {e1}")
             try:
-                # 方法 2：Click(simulateMove=False)
-                target_result.ctrl.Click(simulateMove=False)
+                # 方法 2：标准 Click
+                target_result.ctrl.Click()
                 click_success = True
             except Exception as e2:
-                logger.debug(f"简单 Click 失败: {e2}")
+                logger.debug(f"标准 Click 失败: {e2}")
                 try:
                     # 方法 3：DoubleClick 兜底
                     target_result.ctrl.DoubleClick(simulateMove=False)
@@ -937,7 +990,7 @@ class ChatWindow(BasePage):
         if not click_success:
             return False
 
-        time.sleep(0.8)
+        human_sleep(0.80, spread=0.28, min_s=0.55, max_s=1.30)
 
         chat_input = self._get_chat_input()
         if not chat_input:
@@ -1254,12 +1307,8 @@ class ChatWindow(BasePage):
         return items
 
     def _scroll_message_list(self, cx: int, cy: int, delta: int, steps: int, step_delay: float, settle_time: float) -> None:
-        """以一致的光标位置和时序滚动消息列表。"""
-        win32api.SetCursorPos((cx, cy))
-        for _ in range(steps):
-            win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
-            time.sleep(step_delay)
-        time.sleep(settle_time)
+        """滚动消息列表（支持按拟人化模式随机化步数、步长与光标偏移）。"""
+        human_scroll_wheel(cx, cy, delta, steps, step_delay, settle_time)
 
     def _scroll_message_list_to_bottom(self, msg_list, cx: int, cy: int) -> None:
         """在采集历史记录前先滚动到最新消息。"""
