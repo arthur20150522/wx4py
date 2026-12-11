@@ -401,11 +401,20 @@ class ChatWindow(BasePage):
                 ),
                 "failed to open chat",
             )
+            def _verified_send() -> bool:
+                actual_chat = self._get_active_chat_name(refresh=True)
+                if actual_chat and not self._is_target_chat_active(request.target, actual_chat):
+                    logger.error(
+                        f"发送前二次校验拦截：期望='{request.target}'，实际='{actual_chat}'"
+                    )
+                    return False
+                return self.send_message(request.message)
+
             self._run_send_phase(
                 request,
                 attempt,
                 "send",
-                lambda: self.send_message(request.message),
+                _verified_send,
                 "failed to send message",
             )
         except TargetNotFoundError as exc:
@@ -952,10 +961,49 @@ class ChatWindow(BasePage):
 
         return results
 
+    def _invalidate_input_cache(self) -> None:
+        """清除 ChatInputField 缓存，避免切换会话后读到上一个聊天的输入框。"""
+        self._cached_input = None
+        self._cached_input_time = 0.0
+
+    def _get_active_chat_name(self, *, refresh: bool = True) -> str:
+        """读取当前已打开聊天窗口的名称（微信 4.x 中对应 ChatInputField.Name）。"""
+        if refresh:
+            self._invalidate_input_cache()
+        chat_input = self._get_chat_input()
+        if not chat_input:
+            return ""
+        try:
+            return (getattr(chat_input, "Name", "") or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _is_target_chat_active(target: str, actual_name: str) -> bool:
+        """校验当前已打开会话是否与目标一致。"""
+        actual = re.sub(r"\s+", " ", (actual_name or "")).strip()
+        expected = re.sub(r"\s+", " ", (target or "")).strip()
+        if not actual:
+            # 极少数旧版控件不暴露 Name，不做误拦截
+            return True
+        if not expected:
+            return False
+        # 去除群名末尾可能自带的人数后缀，如 "测试群 (12)"
+        actual_no_count = re.sub(r"\s*[（(]\d+[）)]$", "", actual).strip()
+        return (
+            expected == actual
+            or expected == actual_no_count
+            or expected in actual_no_count
+            or actual_no_count in expected
+        )
+
     def _open_chat_once(self, target: str, target_type: str = 'contact') -> bool:
-        """单次尝试搜索并打开聊天。"""
+        """单次尝试搜索并打开聊天（含切换后目标会话强校验，防止串群发错）。"""
         group_name = GROUP_CHATS if target_type == 'group' else GROUP_CONTACTS
         logger.info(f"正在打开聊天: {target} (类型: {target_type})")
+
+        # 确保每次切换会话前清除旧聊天输入框缓存
+        self._invalidate_input_cache()
 
         results = self.search(target)
         target_result = self._find_target_result(results, target, target_type)
@@ -992,12 +1040,37 @@ class ChatWindow(BasePage):
 
         human_sleep(0.80, spread=0.28, min_s=0.55, max_s=1.30)
 
+        # 强校验：必须重新获取 ChatInputField 并核对当前会话名称是否已切换到 target
+        self._invalidate_input_cache()
         chat_input = self._get_chat_input()
         if not chat_input:
             logger.error("打开聊天后未找到输入框")
             return False
 
-        logger.info(f"聊天已打开: {target}")
+        actual_name = (getattr(chat_input, "Name", "") or "").strip()
+        if actual_name and not self._is_target_chat_active(target, actual_name):
+            logger.warning(
+                f"点击搜索结果后会话未切换（期望='{target}'，实际='{actual_name}'），尝试原生 Click 兜底..."
+            )
+            try:
+                target_result.ctrl.Click(simulateMove=False)
+            except Exception:
+                try:
+                    human_press_key(win32con.VK_RETURN)
+                except Exception:
+                    pass
+            human_sleep(0.65, spread=0.25, min_s=0.45, max_s=1.0)
+            self._invalidate_input_cache()
+            chat_input = self._get_chat_input()
+            actual_name = (getattr(chat_input, "Name", "") or "").strip() if chat_input else ""
+
+        if actual_name and not self._is_target_chat_active(target, actual_name):
+            logger.error(
+                f"切换会话校验失败：期望='{target}'，实际='{actual_name}'，已中止本次发送防止串群"
+            )
+            return False
+
+        logger.info(f"聊天已打开: {target} (实际窗口: {actual_name or 'N/A'})")
         return True
 
     def open_chat(
