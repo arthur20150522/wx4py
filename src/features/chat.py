@@ -809,25 +809,32 @@ class ChatWindow(BasePage):
             return False
 
         try:
-            # 尝试多种方式聚焦搜索框
+            # 先确保微信主窗口处于前台，避免按键发送到其他窗口
+            try:
+                self._window.activate()
+                human_sleep(0.15, spread=0.25, min_s=0.08, max_s=0.30)
+            except Exception:
+                pass
+
+            # 尝试多种方式聚焦搜索框（必须先点击搜索框确保焦点真正落入微信搜索框）
             focused = False
 
-            if is_humanize_enabled():
-                # 拟人化模式：优先使用键盘 Ctrl+F 聚焦搜索框，减少冗余鼠标点击
+            # 方法 1：拟人化点击搜索框（同时确保前台与输入焦点）
+            try:
+                human_click_control(search_edit)
+                human_sleep(0.18, spread=0.28, min_s=0.10, max_s=0.35)
+                focused = True
+            except Exception as e1:
+                logger.debug(f"Click 点击失败: {e1}")
+
+            # 方法 1.5：点击失败时用 Ctrl+F 激活搜索框
+            if not focused and is_humanize_enabled():
                 try:
                     human_ctrl_hotkey(VK_F)
                     human_sleep(0.24, spread=0.30, min_s=0.14, max_s=0.45)
                     focused = True
                 except Exception as e0:
                     logger.debug(f"Ctrl+F 聚焦失败: {e0}")
-
-            # 方法 1：Click 点击
-            if not focused:
-                try:
-                    human_click_control(search_edit)
-                    focused = True
-                except Exception as e1:
-                    logger.debug(f"Click 点击失败: {e1}")
 
             # 方法 2：SetFocus
             if not focused:
